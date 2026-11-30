@@ -90,6 +90,10 @@ class SGDTrainer:
             self.train_step(xb, yb, tf.constant(lr, tf.float32))
             step += 1
 
+    def params_finite(self) -> bool:
+        """False once training has diverged (any NaN/inf in the weights)."""
+        return all(bool(tf.reduce_all(tf.math.is_finite(v))) for v in self.model.trainable_variables)
+
 
 CSV_FIELDS = ["seed", "epoch", "progress",
               # hyperparameters used during this epoch, i.e. a_{t-1} for the state at this checkpoint
@@ -105,13 +109,16 @@ def checkpoint_row(model, seed, epoch, epochs, action: HyperparamAction | None):
     return {"seed": seed, "epoch": epoch, "progress": epoch / epochs, **hparams, **metrics}
 
 
-def run_fixed_schedule(schedule_fn, seed, epochs, csv_path, desc="", config: MLPConfig = MLPConfig()):
+def run_fixed_schedule(schedule_fn, seed, epochs, csv_path, desc="", config: MLPConfig = MLPConfig(),
+                       interval_epochs=1, show_progress=True):
     """Train a fresh model with a fixed, non-adaptive per-epoch schedule and log every epoch to CSV.
 
-    schedule_fn(epoch) returns the HyperparamAction for epoch 1..epochs. Row 0
-    is the initialization (no action yet). Stops early if the loss diverges.
-    Used for the LR sweep, the baseline, the reference pool, and replaying
-    extracted policies. Returns the list of rows.
+    schedule_fn(epoch) returns the HyperparamAction for epoch 1..epochs. With
+    interval_epochs = K, an action's schedule shape spans each K-epoch interval
+    (the same action should then be returned for every epoch of an interval).
+    Row 0 is the initialization (no action yet). Stops early if the loss
+    diverges. Used for the LR sweep, the baseline, the reference pool, and
+    replaying extracted policies. Returns the list of rows.
     """
     os.makedirs(os.path.dirname(csv_path) or ".", exist_ok=True)
     model = build_model(config, seed)
@@ -121,10 +128,11 @@ def run_fixed_schedule(schedule_fn, seed, epochs, csv_path, desc="", config: MLP
         writer = csv.DictWriter(f, fieldnames=CSV_FIELDS)
         writer.writeheader()
         writer.writerow(rows[0])
-        bar = tqdm(range(1, epochs + 1), desc=desc, leave=True)
+        bar = tqdm(range(1, epochs + 1), desc=desc, leave=True, disable=not show_progress)
         for epoch in bar:
             action = schedule_fn(epoch)
-            trainer.train_epoch(action, shuffle_seed=seed * 100_003 + epoch)
+            trainer.train_epoch(action, shuffle_seed=seed * 100_003 + epoch,
+                                interval_epoch=(epoch - 1) % interval_epochs, interval_epochs=interval_epochs)
             row = checkpoint_row(model, seed, epoch, epochs, action)
             rows.append(row)
             writer.writerow(row)

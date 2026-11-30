@@ -42,9 +42,9 @@ $$\widetilde{NC}_i = \mathrm{clip}\left(\frac{NC_i - \mu_i}{s_i}, -3, 3\right), 
 
 **Reward**, measured against the seed-averaged baseline at the same epoch:
 
-$$r_t = \tfrac12\left(\text{Acc}_{t+1} - \overline{\text{Acc}}^{SGD}_{t+1}\right) + \tfrac12\, s\left(\overline{D}^{SGD}_{t+1} - D_{t+1}\right)$$
+$$r_t = \tfrac12\left(\widetilde{\text{Acc}}_{t+1} - \overline{\widetilde{\text{Acc}}}^{SGD}_{t+1}\right) + \tfrac12\, s\left(\overline{D}^{SGD}_{t+1} - D_{t+1}\right)$$
 
-with $s = +1$ for the Expression agent and $s = -1$ for the Suppression agent. A policy that copies SGD earns zero return in expectation.
+with $s = +1$ for the Expression agent and $s = -1$ for the Suppression agent. Training accuracy is standardized with the same rule and reference pool as the NC metrics, $\widetilde{\text{Acc}} = \mathrm{clip}((\text{Acc} - \mu_{acc})/s_{acc}, -3, 3)$, so both terms are in the same units. With raw accuracy, one accuracy point was worth 1/100 of one standardized unit of $D$, and the Suppression agent learned to suppress collapse by never fitting the data. A policy that copies SGD earns zero return in expectation.
 
 **Termination:** after a warm-up, an episode ends with a penalty if training accuracy falls more than 20 percentage points below the baseline at the same epoch.
 
@@ -59,7 +59,7 @@ All metrics are computed on the training set; there is no held-out split, since 
 | `eval.py` | NC1-NC4, loss/accuracy, norms (implemented); `NCStandardizer` | Partial |
 | `sgd_trainer.py` | SGD-with-momentum trainer (PyTorch-style momentum and weight decay), per-epoch CSV logging | Implemented |
 | `train_baseline.py` | Initial-LR sweep, 10-seed SGD baseline, seed-averaged curves | Implemented |
-| `train_agents.py` | Reference pool, `NCTrainingEnv`, PPO agents, policy extraction, search comparison | Skeleton |
+| `train_agents.py` | Reference pool, robust standardizer fit, `NCTrainingEnv`, hand-written PPO (TensorFlow), evaluation; policy extraction and search comparison still stubs | Partial |
 | `visualization.py` | Plots of metric trajectories and feature projections | Empty |
 
 ## Setup
@@ -83,6 +83,16 @@ python train_baseline.py baseline    # 10 seeds at the selected LR -> results/ba
 ```
 
 Each run writes a CSV with one row per epoch: the hyperparameters used that epoch, training loss and accuracy, raw NC1-NC4, and feature and weight norms. `results/baseline/baseline_mean.csv` holds the per-epoch mean and std across seeds.
+
+Train the agents (T = 600, K = 30, so H = 20 decisions; episodes run in parallel worker processes):
+
+```bash
+python train_agents.py pool                        # 20 random-action runs -> results/reference_pool/, then results/standardizer.json
+python train_agents.py train --mode expression     # PPO -> results/agents/expression/ (resumes if interrupted)
+python train_agents.py evaluate --mode expression  # deterministic rollouts on evaluation seeds 1000-1009
+```
+
+Swap `expression` for `suppression` to train the second agent. An episode that diverges, or whose training accuracy falls more than 20 points below the baseline after epoch 40, ends with a reward of -90 = -4.5 x H, the worst achievable return of a full episode (accuracy term >= -1.5, collapse term >= -3 per step), so ending early can never pay.
 
 ## Planned experiments
 

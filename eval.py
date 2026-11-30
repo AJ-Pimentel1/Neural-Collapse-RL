@@ -5,9 +5,11 @@ the penultimate-layer features. Metrics are computed in float64 so the
 pseudo-inverse in NC1 is stable once Sigma_B becomes (near) rank C - 1.
 """
 
+import json
 import math
 from dataclasses import dataclass
 
+import numpy as np
 import tensorflow as tf
 
 
@@ -111,31 +113,71 @@ def evaluate_checkpoint(model, X, y, num_classes) -> dict:
 
 
 class NCStandardizer:
-    """Standardizes the raw NC metrics so no single metric dominates D.
+    """Standardizes the raw NC metrics (so no single metric dominates D) and accuracy.
 
-    NC~_i = clip((NC_i - mu_i) / s_i, -3, 3) and D = mean_i NC~_i (lower = more
-    collapsed). (mu_i, s_i) are fit once on a reference pool of runs (SGD
-    baseline plus runs with uniformly random actions) and then frozen, so the
-    reward stays stationary during agent training.
+    NC~_i = clip((NC_i - m_i) / s_i, -3, 3) and D = mean_i NC~_i (lower = more
+    collapsed). m_i is the median and s_i = IQR_i / 1.349 (equal to the standard
+    deviation for normal data) over all checkpoints of a reference pool of runs
+    (SGD baseline plus runs with uniformly random actions). Median and IQR are
+    used instead of mean and s.d. because high learning rates produce transient
+    NC1 spikes in the thousands. The statistics are fit once and then frozen, so
+    the reward stays stationary during agent training.
     """
 
     METRICS = ("nc1", "nc2", "nc3", "nc4")
+    # Training accuracy is standardized with the same rule so the reward's accuracy and
+    # collapse terms are in the same units (one robust s.d. of the reference pool).
+    ACC = "acc"
+    CLIP = 3.0
 
-    def __init__(self):
-        """Initialize empty mean/std containers and a fitted flag."""
+    def __init__(self, center=None, scale=None, n_records=0):
+        self.center = center or {}
+        self.scale = scale or {}
+        self.n_records = n_records
 
     def fit(self, records: list[dict]) -> "NCStandardizer":
-        """Compute mu_i and s_i for each NC metric over all checkpoints in records."""
+        """Fit median and IQR-based scale per NC metric and for accuracy.
+
+        Checkpoints whose loss is not finite (diverged runs) are skipped: their NC
+        metrics are NaN and their accuracy (argmax of NaN logits) is meaningless.
+        """
+        finite = [r for r in records if math.isfinite(r["loss"])]
+        for k in self.METRICS + (self.ACC,):
+            vals = np.array([r[k] for r in finite], dtype=float)
+            vals = vals[np.isfinite(vals)]
+            q25, q50, q75 = np.percentile(vals, [25, 50, 75])
+            self.center[k] = float(q50)
+            self.scale[k] = float(max((q75 - q25) / 1.349, 1e-12))
+        self.n_records = len(records)
+        return self
+
+    def _z(self, k, value) -> float:
+        return float(np.clip((value - self.center[k]) / self.scale[k], -self.CLIP, self.CLIP))
 
     def transform(self, metrics: dict) -> dict:
-        """Return clip((NC_i - mu_i) / s_i, -3, 3) for each NC metric."""
+        """Return clip((NC_i - m_i) / s_i, -3, 3) for each NC metric (NaN stays NaN)."""
+        return {k: self._z(k, metrics[k]) for k in self.METRICS}
+
+    def standardize_acc(self, acc: float) -> float:
+        """Return clip((Acc - m_acc) / s_acc, -3, 3)."""
+        return self._z(self.ACC, acc)
 
     def composite_distance(self, metrics: dict) -> float:
         """Return D: the equal-weight average of the four standardized metrics."""
+        return float(np.mean(list(self.transform(metrics).values())))
 
     def save(self, path: str) -> None:
-        """Write the frozen statistics to disk (e.g. JSON)."""
+        """Write the frozen statistics to JSON."""
+        with open(path, "w") as f:
+            json.dump({"center": self.center, "scale": self.scale, "n_records": self.n_records,
+                       "clip": self.CLIP, "scale_rule": "IQR / 1.349"}, f, indent=2)
 
     @classmethod
     def load(cls, path: str) -> "NCStandardizer":
         """Load frozen statistics written by save."""
+        with open(path) as f:
+            d = json.load(f)
+        if cls.ACC not in d["center"]:
+            raise ValueError(f"{path} has no accuracy statistics; refit with "
+                             "`python train_agents.py fit-standardizer`")
+        return cls(d["center"], d["scale"], d["n_records"])
